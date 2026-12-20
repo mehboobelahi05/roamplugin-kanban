@@ -6,8 +6,8 @@
  *   - Each column's children are the cards (real Roam blocks).
  *
  * Views (per board):
- *   - Board:    columns with drag-and-drop cards
- *   - Overview: totals, completion %, and a grid of boxes, one per block
+ *   - Board:    columns with drag-and-drop cards, editable in place
+ *   - Overview: totals, completion %, and a grid of editable boxes
  */
 
 const TAG = "#kanban";
@@ -22,6 +22,7 @@ let xapi = null;
 let rapi = null;
 let observer = null;
 let debounceTimer = null;
+let pendingFocus = null;        // uid of a newly created card to focus after render
 const views = new Map();        // boardUid -> "board" | "overview"
 const sigs = new WeakMap();     // board block element -> last render signature
 
@@ -37,9 +38,18 @@ const STYLE = `
   .kb-col.over{background:#eaf2ff;border-color:#2563eb}
   .kb-col-h{display:flex;justify-content:space-between;align-items:center;font-weight:600;margin-bottom:8px;padding:0 2px}
   .kb-count{background:#e5e7eb;color:#4b5563;border-radius:10px;padding:0 8px;font-size:12px;font-weight:500}
-  .kb-card{background:#ffffff;border:1px solid #e3e5e8;border-radius:8px;padding:9px 11px;margin-bottom:8px;cursor:grab;box-shadow:0 1px 2px rgba(0,0,0,.06);word-break:break-word}
-  .kb-card:hover{border-color:#93c5fd;box-shadow:0 2px 6px rgba(0,0,0,.08)}
+  .kb-card,.kb-box{background:#ffffff;border:1px solid #e3e5e8;border-radius:8px;padding:8px 10px;margin-bottom:8px;box-shadow:0 1px 2px rgba(0,0,0,.06);display:flex;gap:6px;align-items:flex-start}
+  .kb-card:hover,.kb-box:hover,.kb-card:focus-within,.kb-box:focus-within{border-color:#93c5fd;box-shadow:0 2px 6px rgba(0,0,0,.08)}
   .kb-card.dragging{opacity:.4}
+  .kb-handle{cursor:grab;color:#9ca3af;user-select:none;line-height:20px;font-size:14px;flex:none}
+  .kb-handle:active{cursor:grabbing}
+  .kb-body{flex:1;min-width:0;display:flex;flex-direction:column}
+  .kb-tag{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#6b7280;margin-bottom:4px}
+  .kb-edit{width:100%;border:none;background:transparent;resize:none;font:inherit;color:#1f2328;outline:none;padding:0;margin:0;overflow:hidden;line-height:1.4;display:block}
+  .kb-edit::placeholder{color:#9ca3af}
+  .kb-edit:focus{background:#f9fafb;border-radius:4px}
+  .kb-open{color:#9ca3af;cursor:pointer;font-size:12px;flex:none;line-height:20px;padding:0 2px}
+  .kb-open:hover{color:#2563eb}
   .kb-add{color:#6b7280;cursor:pointer;padding:4px 2px;font-size:13px}
   .kb-add:hover{color:#1f2328}
   .kb-stats{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px}
@@ -48,10 +58,8 @@ const STYLE = `
   .kb-stat b{display:block;font-size:20px;margin-top:2px;color:#1f2328}
   .kb-track{height:6px;background:#e5e7eb;border-radius:3px;margin-top:6px;overflow:hidden}
   .kb-fill{height:100%;background:#2563eb}
-  .kb-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px}
-  .kb-box{background:#ffffff;border:1px solid #e3e5e8;border-radius:10px;padding:12px;cursor:pointer;min-height:70px;box-shadow:0 1px 2px rgba(0,0,0,.05)}
-  .kb-box:hover{border-color:#93c5fd}
-  .kb-tag{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#6b7280;margin-bottom:6px}
+  .kb-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}
+  .kb-grid .kb-box{margin-bottom:0;flex-direction:column;min-height:70px;padding:10px 12px}
   .${HIDE_CLASS}{display:none!important}
   @media (max-width:800px){.kb-board{grid-template-columns:repeat(4,240px)}}
 `;
@@ -110,20 +118,55 @@ async function moveCard(cardUid, colUid, index) {
   await rapi.moveBlock({ location: { "parent-uid": colUid, order: index }, block: { uid: cardUid } });
 }
 
-async function addCard(colUid, count) {
+async function addCard(boardUid, colUid, count) {
   const uid = rapi.util.generateUID();
   await rapi.createBlock({ location: { "parent-uid": colUid, order: count }, block: { string: "", uid } });
-  openBlock(uid);
+  pendingFocus = uid;
+  refresh(boardUid, true);
 }
 
 // Index where a card dropped at clientY should land, ignoring the card being dragged.
 function dropIndex(zone, clientY) {
-  const cards = [...zone.querySelectorAll(".kb-card:not(.dragging)")];
+  const cards = [...zone.querySelectorAll(":scope > .kb-card:not(.dragging)")];
   for (let i = 0; i < cards.length; i++) {
     const r = cards[i].getBoundingClientRect();
     if (clientY < r.top + r.height / 2) return i;
   }
   return cards.length;
+}
+
+// Makes a textarea edit its Roam block in place.
+// Enter saves, Shift+Enter adds a line, Escape reverts.
+function attachEditor(ta, uid, boardUid) {
+  const fit = () => { ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px"; };
+  let original = ta.value;
+
+  ta.addEventListener("input", fit);
+  ta.addEventListener("focus", () => { original = ta.value; });
+  ta.addEventListener("keydown", e => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      ta.blur();
+    } else if (e.key === "Escape") {
+      ta.value = original;
+      fit();
+      ta.blur();
+    }
+  });
+  ta.addEventListener("blur", async () => {
+    const next = ta.value.trim();
+    if (next === original.trim()) return;
+    original = ta.value;
+    try {
+      await rapi.updateBlock({ block: { uid, string: next } });
+    } catch (err) {
+      console.error("Kanban: failed to save block", err);
+    }
+    refresh(boardUid, true);
+  });
+
+  requestAnimationFrame(fit);
+  return ta;
 }
 
 // ---------- rendering ----------
@@ -134,6 +177,37 @@ function renderBar(boardUid, view) {
     h("button", { class: "kb-btn" + (view === "board" ? " on" : ""), text: "Board", onclick: () => set("board") }),
     h("button", { class: "kb-btn" + (view === "overview" ? " on" : ""), text: "Overview", onclick: () => set("overview") }),
   );
+}
+
+function renderCard(boardUid, card) {
+  const wrap = h("div", { class: "kb-card", "data-uid": card.uid });
+
+  const handle = h("span", {
+    class: "kb-handle",
+    title: "Drag to move",
+    draggable: "true",
+    ondragstart: e => {
+      e.dataTransfer.setData("text/plain", card.uid);
+      e.dataTransfer.effectAllowed = "move";
+      e.dataTransfer.setDragImage(wrap, 20, 16);
+      wrap.classList.add("dragging");
+    },
+    ondragend: () => wrap.classList.remove("dragging"),
+  }, "⠿");
+
+  const ta = h("textarea", {
+    class: "kb-edit",
+    rows: "1",
+    placeholder: "Untitled",
+    "data-uid": card.uid,
+  });
+  ta.value = card.text;
+  attachEditor(ta, card.uid, boardUid);
+
+  const open = h("span", { class: "kb-open", title: "Open block", text: "↗", onclick: () => openBlock(card.uid) });
+
+  wrap.append(handle, h("div", { class: "kb-body" }, ta), open);
+  return wrap;
 }
 
 function renderBoard(boardUid, cols) {
@@ -154,24 +228,14 @@ function renderBoard(boardUid, cols) {
       h("div", { class: "kb-col-h" },
         h("span", { text: col.name }),
         h("span", { class: "kb-count", text: String(col.items.length) })),
-      col.items.map(card => h("div", {
-        class: "kb-card",
-        draggable: "true",
-        ondragstart: e => {
-          e.dataTransfer.setData("text/plain", card.uid);
-          e.dataTransfer.effectAllowed = "move";
-          e.currentTarget.classList.add("dragging");
-        },
-        ondragend: e => e.currentTarget.classList.remove("dragging"),
-        onclick: () => openBlock(card.uid),
-      }, display(card.text) || "(untitled)")),
-      h("div", { class: "kb-add", text: "+ New task", onclick: () => addCard(col.uid, col.items.length) }),
+      col.items.map(card => renderCard(boardUid, card)),
+      h("div", { class: "kb-add", text: "+ New task", onclick: () => addCard(boardUid, col.uid, col.items.length) }),
     );
     return zone;
   }));
 }
 
-function renderOverview(cols) {
+function renderOverview(boardUid, cols) {
   const total = cols.reduce((n, c) => n + c.items.length, 0);
   const doneCol = cols.find(c => /done/i.test(c.name)) || cols[cols.length - 1];
   const done = doneCol ? doneCol.items.length : 0;
@@ -189,10 +253,16 @@ function renderOverview(cols) {
         h("b", { text: String(c.items.length) }))),
     ),
     h("div", { class: "kb-grid" },
-      cols.flatMap(c => c.items.map(it =>
-        h("div", { class: "kb-box", onclick: () => openBlock(it.uid) },
-          h("div", { class: "kb-tag", text: c.name }),
-          h("div", { text: display(it.text) || "(untitled)" }))))),
+      cols.flatMap(c => c.items.map(it => {
+        const ta = h("textarea", { class: "kb-edit", rows: "1", placeholder: "Untitled", "data-uid": it.uid });
+        ta.value = it.text;
+        attachEditor(ta, it.uid, boardUid);
+        return h("div", { class: "kb-box", "data-uid": it.uid },
+          h("div", { class: "kb-body" },
+            h("div", { class: "kb-tag", text: c.name }),
+            ta),
+          h("span", { class: "kb-open", title: "Open block", text: "↗", onclick: () => openBlock(it.uid) }));
+      }))),
   );
 }
 
@@ -221,15 +291,20 @@ function refresh(boardUid, force = false) {
 
   for (const el of findBlockEls(boardUid)) {
     let panel = el.querySelector(":scope > .kb-panel");
-    if (!force && panel && sigs.get(el) === sig) continue;
+
+    // Don't rebuild while the user is typing in this board
+    const typing = panel && panel.contains(document.activeElement) &&
+      document.activeElement.tagName === "TEXTAREA";
+    if (!force && panel && (typing || sigs.get(el) === sig)) continue;
     sigs.set(el, sig);
 
     if (!panel) {
       panel = h("div", { class: "kb-panel" });
       panel.dataset.uid = boardUid;
-      // Keep clicks inside the board from entering Roam's block editing
-      ["mousedown", "click", "keydown", "keyup"].forEach(ev =>
-        panel.addEventListener(ev, e => e.stopPropagation()));
+      // Keep interactions inside the board from triggering Roam's own handlers
+      ["mousedown", "click", "keydown", "keyup",
+       "dragstart", "dragend", "dragover", "dragenter", "dragleave", "drop"]
+        .forEach(ev => panel.addEventListener(ev, e => e.stopPropagation()));
       const main = el.querySelector(":scope > .rm-block-main") || el.firstElementChild;
       main?.after(panel);
     }
@@ -237,8 +312,13 @@ function refresh(boardUid, force = false) {
     el.querySelector(":scope > .rm-block-children")?.classList.add(HIDE_CLASS);
     panel.replaceChildren(
       renderBar(boardUid, view),
-      view === "board" ? renderBoard(boardUid, cols) : renderOverview(cols),
+      view === "board" ? renderBoard(boardUid, cols) : renderOverview(boardUid, cols),
     );
+
+    if (pendingFocus) {
+      const ta = panel.querySelector(`textarea[data-uid="${pendingFocus}"]`);
+      if (ta) { ta.focus(); pendingFocus = null; }
+    }
   }
 }
 
@@ -263,16 +343,13 @@ async function createKanban() {
   const existing = root?.[":block/children"] || [];
   const alreadyTagged = /#(\[\[kanban\]\]|kanban)(?![\w-])/i.test(title);
 
-  // Already a board with columns: just make sure it shows
   if (alreadyTagged && existing.length) {
-    views.set(boardUid, views.get(boardUid) || "board");
     refresh(boardUid, true);
     return;
   }
 
   if (!alreadyTagged) {
-    const newString = `${title || "Kanban"} ${TAG}`;
-    await rapi.updateBlock({ block: { uid: boardUid, string: newString } });
+    await rapi.updateBlock({ block: { uid: boardUid, string: `${title || "Kanban"} ${TAG}` } });
   }
 
   const names = getColumnNames();
