@@ -6,8 +6,11 @@
  *   - Each column's children are the cards (real Roam blocks).
  *
  * Views (per board):
- *   - Board:    columns with drag-and-drop cards, editable in place
- *   - Overview: totals, completion %, and a grid of editable boxes
+ *   - Board:    columns with drag-and-drop cards
+ *   - Overview: totals, completion %, and a grid of boxes
+ *
+ * Cards show rendered text. Click to edit; leaving the field saves and
+ * returns to the rendered view.
  */
 
 const TAG = "#kanban";
@@ -22,7 +25,7 @@ let xapi = null;
 let rapi = null;
 let observer = null;
 let debounceTimer = null;
-let pendingFocus = null;        // uid of a newly created card to focus after render
+let pendingFocus = null;        // uid of a newly created card to open for editing
 const views = new Map();        // boardUid -> "board" | "overview"
 const sigs = new WeakMap();     // board block element -> last render signature
 
@@ -39,15 +42,24 @@ const STYLE = `
   .kb-col-h{display:flex;justify-content:space-between;align-items:center;font-weight:600;margin-bottom:8px;padding:0 2px}
   .kb-count{background:#e5e7eb;color:#4b5563;border-radius:10px;padding:0 8px;font-size:12px;font-weight:500}
   .kb-card,.kb-box{background:#ffffff;border:1px solid #e3e5e8;border-radius:8px;padding:8px 10px;margin-bottom:8px;box-shadow:0 1px 2px rgba(0,0,0,.06);display:flex;gap:6px;align-items:flex-start}
-  .kb-card:hover,.kb-box:hover,.kb-card:focus-within,.kb-box:focus-within{border-color:#93c5fd;box-shadow:0 2px 6px rgba(0,0,0,.08)}
+  .kb-card:hover,.kb-box:hover{border-color:#93c5fd;box-shadow:0 2px 6px rgba(0,0,0,.08)}
   .kb-card.dragging{opacity:.4}
   .kb-handle{cursor:grab;color:#9ca3af;user-select:none;line-height:20px;font-size:14px;flex:none}
   .kb-handle:active{cursor:grabbing}
   .kb-body{flex:1;min-width:0;display:flex;flex-direction:column}
   .kb-tag{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#6b7280;margin-bottom:4px}
-  .kb-edit{width:100%;border:none;background:transparent;resize:none;font:inherit;color:#1f2328;outline:none;padding:0;margin:0;overflow:hidden;line-height:1.4;display:block}
+  .kb-text{color:#1f2328;cursor:text;min-height:20px;word-break:break-word;white-space:normal;border-radius:4px;padding:1px 2px;margin:-1px -2px}
+  .kb-text:hover{background:#f9fafb}
+  .kb-text.kb-editing{background:transparent}
+  .kb-text b{font-weight:700}
+  .kb-text i{font-style:italic}
+  .kb-text s{text-decoration:line-through}
+  .kb-text mark{background:#fef08a;color:inherit;padding:0 2px;border-radius:2px}
+  .kb-link{color:#2563eb}
+  .kb-placeholder{color:#9ca3af}
+  .kb-edit{display:block;width:100%;box-sizing:border-box;border:none;background:#ffffff;resize:none;font:inherit;color:#1f2328;outline:none;padding:0;margin:0;overflow:hidden;line-height:1.4;box-shadow:none}
+  .kb-edit::selection{background:#bfdbfe}
   .kb-edit::placeholder{color:#9ca3af}
-  .kb-edit:focus{background:#f9fafb;border-radius:4px}
   .kb-open{color:#9ca3af;cursor:pointer;font-size:12px;flex:none;line-height:20px;padding:0 2px}
   .kb-open:hover{color:#2563eb}
   .kb-add{color:#6b7280;cursor:pointer;padding:4px 2px;font-size:13px}
@@ -59,7 +71,7 @@ const STYLE = `
   .kb-track{height:6px;background:#e5e7eb;border-radius:3px;margin-top:6px;overflow:hidden}
   .kb-fill{height:100%;background:#2563eb}
   .kb-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}
-  .kb-grid .kb-box{margin-bottom:0;flex-direction:column;min-height:70px;padding:10px 12px}
+  .kb-grid .kb-box{margin-bottom:0;flex-direction:row;min-height:70px;padding:10px 12px}
   .${HIDE_CLASS}{display:none!important}
   @media (max-width:800px){.kb-board{grid-template-columns:repeat(4,240px)}}
 `;
@@ -81,7 +93,6 @@ const h = (tag, props = {}, ...kids) => {
 // ---------- data helpers ----------
 const sortByOrder = arr => (arr || []).slice().sort((a, b) => a[":block/order"] - b[":block/order"]);
 const rawText = b => (b?.[":block/string"] || "").trim();
-const display = s => (s || "").replace(/\[\[(.*?)\]\]/g, "$1").trim();
 
 const getColumnNames = () => {
   const names = (xapi.settings.get("columns") || "")
@@ -111,6 +122,21 @@ function findRoots() {
   return [...ids];
 }
 
+// ---------- rendering text like a Roam block (basic markup) ----------
+const escapeHtml = s => s.replace(/[&<>"']/g, c =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function renderMarkup(text) {
+  return escapeHtml(text)
+    .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
+    .replace(/__(.+?)__/g, "<i>$1</i>")
+    .replace(/\^\^(.+?)\^\^/g, "<mark>$1</mark>")
+    .replace(/~~(.+?)~~/g, "<s>$1</s>")
+    .replace(/\[\[(.+?)\]\]/g, '<span class="kb-link">$1</span>')
+    .replace(/(^|\s)#([\w\-\/]+)/g, '$1<span class="kb-link">#$2</span>')
+    .replace(/\n/g, "<br>");
+}
+
 // ---------- block actions ----------
 const openBlock = uid => rapi.ui.mainWindow.openBlock({ block: { uid } });
 
@@ -135,38 +161,64 @@ function dropIndex(zone, clientY) {
   return cards.length;
 }
 
-// Makes a textarea edit its Roam block in place.
-// Enter saves, Shift+Enter adds a line, Escape reverts.
-function attachEditor(ta, uid, boardUid) {
-  const fit = () => { ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px"; };
-  let original = ta.value;
+// ---------- display / edit switching ----------
+// The holder shows rendered text. Clicking it swaps in a textarea.
+// Leaving the textarea saves (if changed) and swaps back to rendered text.
 
+function showText(holder) {
+  const t = holder._text || "";
+  holder.classList.remove("kb-editing");
+  holder.innerHTML = t.trim()
+    ? renderMarkup(t)
+    : '<span class="kb-placeholder">Untitled</span>';
+}
+
+function startEdit(holder, uid) {
+  if (holder.querySelector("textarea")) return;
+  const original = holder._text || "";
+
+  const ta = h("textarea", { class: "kb-edit", rows: "1", placeholder: "Untitled" });
+  ta.value = original;
+  holder.classList.add("kb-editing");
+  holder.replaceChildren(ta);
+
+  const fit = () => { ta.style.height = "auto"; ta.style.height = ta.scrollHeight + "px"; };
   ta.addEventListener("input", fit);
-  ta.addEventListener("focus", () => { original = ta.value; });
   ta.addEventListener("keydown", e => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       ta.blur();
     } else if (e.key === "Escape") {
+      e.preventDefault();
       ta.value = original;
-      fit();
       ta.blur();
     }
   });
   ta.addEventListener("blur", async () => {
     const next = ta.value.trim();
-    if (next === original.trim()) return;
-    original = ta.value;
-    try {
-      await rapi.updateBlock({ block: { uid, string: next } });
-    } catch (err) {
-      console.error("Kanban: failed to save block", err);
+    if (next !== original.trim()) {
+      holder._text = next;
+      try {
+        await rapi.updateBlock({ block: { uid, string: next } });
+      } catch (err) {
+        console.error("Kanban: failed to save block", err);
+        holder._text = original;
+      }
     }
-    refresh(boardUid, true);
+    showText(holder);
   });
 
-  requestAnimationFrame(fit);
-  return ta;
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+  fit();
+}
+
+function makeText(uid, text) {
+  const holder = h("div", { class: "kb-text", "data-uid": uid, title: "Click to edit" });
+  holder._text = text;
+  showText(holder);
+  holder.addEventListener("click", () => startEdit(holder, uid));
+  return holder;
 }
 
 // ---------- rendering ----------
@@ -180,7 +232,7 @@ function renderBar(boardUid, view) {
 }
 
 function renderCard(boardUid, card) {
-  const wrap = h("div", { class: "kb-card", "data-uid": card.uid });
+  const wrap = h("div", { class: "kb-card" });
 
   const handle = h("span", {
     class: "kb-handle",
@@ -195,18 +247,9 @@ function renderCard(boardUid, card) {
     ondragend: () => wrap.classList.remove("dragging"),
   }, "⠿");
 
-  const ta = h("textarea", {
-    class: "kb-edit",
-    rows: "1",
-    placeholder: "Untitled",
-    "data-uid": card.uid,
-  });
-  ta.value = card.text;
-  attachEditor(ta, card.uid, boardUid);
-
   const open = h("span", { class: "kb-open", title: "Open block", text: "↗", onclick: () => openBlock(card.uid) });
 
-  wrap.append(handle, h("div", { class: "kb-body" }, ta), open);
+  wrap.append(handle, h("div", { class: "kb-body" }, makeText(card.uid, card.text)), open);
   return wrap;
 }
 
@@ -253,16 +296,12 @@ function renderOverview(boardUid, cols) {
         h("b", { text: String(c.items.length) }))),
     ),
     h("div", { class: "kb-grid" },
-      cols.flatMap(c => c.items.map(it => {
-        const ta = h("textarea", { class: "kb-edit", rows: "1", placeholder: "Untitled", "data-uid": it.uid });
-        ta.value = it.text;
-        attachEditor(ta, it.uid, boardUid);
-        return h("div", { class: "kb-box", "data-uid": it.uid },
+      cols.flatMap(c => c.items.map(it =>
+        h("div", { class: "kb-box" },
           h("div", { class: "kb-body" },
             h("div", { class: "kb-tag", text: c.name }),
-            ta),
-          h("span", { class: "kb-open", title: "Open block", text: "↗", onclick: () => openBlock(it.uid) }));
-      }))),
+            makeText(it.uid, it.text)),
+          h("span", { class: "kb-open", title: "Open block", text: "↗", onclick: () => openBlock(it.uid) }))))),
   );
 }
 
@@ -292,10 +331,10 @@ function refresh(boardUid, force = false) {
   for (const el of findBlockEls(boardUid)) {
     let panel = el.querySelector(":scope > .kb-panel");
 
-    // Don't rebuild while the user is typing in this board
-    const typing = panel && panel.contains(document.activeElement) &&
+    // Don't rebuild while the user is editing a card in this board
+    const editing = panel && panel.contains(document.activeElement) &&
       document.activeElement.tagName === "TEXTAREA";
-    if (!force && panel && (typing || sigs.get(el) === sig)) continue;
+    if (!force && panel && (editing || sigs.get(el) === sig)) continue;
     sigs.set(el, sig);
 
     if (!panel) {
@@ -316,8 +355,8 @@ function refresh(boardUid, force = false) {
     );
 
     if (pendingFocus) {
-      const ta = panel.querySelector(`textarea[data-uid="${pendingFocus}"]`);
-      if (ta) { ta.focus(); pendingFocus = null; }
+      const holder = panel.querySelector(`.kb-text[data-uid="${pendingFocus}"]`);
+      if (holder) { startEdit(holder, pendingFocus); pendingFocus = null; }
     }
   }
 }
