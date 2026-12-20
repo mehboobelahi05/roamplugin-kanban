@@ -1,0 +1,15 @@
+{
+  "name": "roam-kanban-board",
+  "version": "1.0.0",
+  "description": "Kanban boards built from Roam blocks, with Board and Overview views.",
+  "main": "index.js",
+  "license": "MIT",
+  "keywords": ["roam", "roam-depot", "kanban", "board", "tasks"],
+  "roamDepot": {
+    "name": "Kanban Board",
+    "description": "Turn any block into a Kanban board. Columns and cards are Roam blocks. Switch between a light Board view and an Overview dashboard.",
+    "authorName": "Your Name",
+    "authorUrl": "https://github.com/your-github-username",
+    "tags": ["kanban", "board", "tasks", "project management"]
+  }
+}
